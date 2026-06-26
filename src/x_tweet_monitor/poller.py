@@ -117,32 +117,54 @@ class TweetPoller:
             return f"@{result.username}:基线({result.api_count}条)"
         return f"@{result.username}:OK({result.api_count})"
 
+    def _fetch_tweets(
+        self, user_id: str, since_id: str | None
+    ) -> tuple[list[Tweet], int, str | None]:
+        """分页拉取 since_id 之后的全部推文，返回 (推文列表, API 计数, 错误信息)。"""
+        all_tweets: list[Tweet] = []
+        api_count = 0
+        pagination_token: str | None = None
+
+        while True:
+            params: dict = {
+                "max_results": 100,
+                "tweet_fields": ["created_at", "text"],
+            }
+            if since_id:
+                params["since_id"] = since_id
+            if self.settings.exclude_retweets:
+                params["exclude"] = ["retweets"]
+            if pagination_token:
+                params["pagination_token"] = pagination_token
+
+            try:
+                response = self.client.get_users_tweets(user_id, **params)
+            except Exception as exc:
+                return [], api_count, str(exc)
+
+            tweets: list[Tweet] = response.data or []
+            meta = response.meta or {}
+            api_count += int(meta.get("result_count", len(tweets)))
+            all_tweets.extend(tweets)
+
+            pagination_token = meta.get("next_token")
+            if not pagination_token:
+                break
+
+        return all_tweets, api_count, None
+
     def _poll_user(self, username: str) -> UserPollResult:
         user_id = self._user_ids[username]
         since_id = self._state.get(username)
 
-        params: dict = {
-            "max_results": 10,
-            "tweet_fields": ["created_at", "text"],
-        }
-        if since_id:
-            params["since_id"] = since_id
-        if self.settings.exclude_retweets:
-            params["exclude"] = ["retweets"]
-
-        try:
-            response = self.client.get_users_tweets(user_id, **params)
-        except Exception as exc:
+        tweets, api_count, error = self._fetch_tweets(user_id, since_id)
+        if error is not None:
             return UserPollResult(
                 username=username,
                 ok=False,
                 cursor=since_id,
-                error=str(exc),
+                error=error,
             )
-
-        tweets: list[Tweet] = response.data or []
-        meta = response.meta or {}
-        api_count = int(meta.get("result_count", len(tweets)))
 
         if not tweets:
             return UserPollResult(
@@ -165,19 +187,26 @@ class TweetPoller:
             )
 
         new_tweets = sorted(tweets, key=lambda t: int(t.id))
+        last_notified_id = since_id
+        notified_count = 0
         for tweet in new_tweets:
             try:
                 self.notifier.send_tweet(username, tweet)
             except Exception:
                 logger.exception("推送钉钉失败 (tweet_id={})", tweet.id)
+                break
+            last_notified_id = str(tweet.id)
+            notified_count += 1
 
-        self._state[username] = newest_id
+        if last_notified_id != since_id:
+            self._state[username] = last_notified_id
+
         return UserPollResult(
             username=username,
             ok=True,
             api_count=api_count,
-            new_count=len(new_tweets),
-            cursor=newest_id,
+            new_count=notified_count,
+            cursor=last_notified_id,
         )
 
     def run(self, should_run: Callable[[], bool]) -> None:
